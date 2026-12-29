@@ -29,6 +29,15 @@ NORMALISE = {
     # #2570 and #3651 for more information.
     "steam": "gas",
 }
+# The source lists these plants without a technology in parentheses.
+TECHNOLOGY_BY_PLANT = {
+    # Eight mobile gas turbines of 30 MW each, see
+    # https://tonyelumelu.com/chairmans-remarks-at-the-afam-3-fast-power-commissioning-at-transafam-power-ltd-afam-rivers-state
+    "AFAM III FAST POWER": "gas",
+    # Listed as a hydropower plant by the regulator (PDF page 21), see
+    # https://nerc.gov.ng/wp-content/uploads/2026/04/2025_Q4-Report.pdf
+    "ZUNGERU": "hydro",
+}
 PATTERN = re.compile(r"\((.*)\)")
 TIMEZONE = ZoneInfo("Africa/Lagos")
 
@@ -62,10 +71,14 @@ def get_data(session: Session, logger: Logger, timestamp: datetime):
 
     for row in rows:
         _, source, *power, _ = (tag.text for tag in row.find_all("td"))
+        plant = source.strip()
         try:
-            technology = NORMALISE[PATTERN.search(source).group(1).casefold()]
+            technology = (
+                TECHNOLOGY_BY_PLANT.get(plant)
+                or NORMALISE[PATTERN.search(plant).group(1).casefold()]
+            )
         except (AttributeError, KeyError):
-            logger.warning(f"Unexpected source '{source.strip()}' encountered")
+            logger.warning(f"Unexpected source '{plant}' encountered")
             continue
         for hour in range(0, max_hour):
             production_dict[timestamp.replace(hour=hour)].add_value(
