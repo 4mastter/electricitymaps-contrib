@@ -1,10 +1,13 @@
 import json
 import re
 from datetime import datetime, timedelta
+from io import BytesIO
 from logging import Logger, getLogger
 from typing import Any
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
+import pdfplumber
 from bs4 import BeautifulSoup
 from requests import Session
 
@@ -20,12 +23,42 @@ from electricitymap.contrib.parsers.lib.exceptions import ParserException
 
 EGAT_GENERATION_URL = "https://www.sothailand.com/sysgen/ws/sysgen"
 EGAT_URL = "www.egat.co.th"
-MEA_BASEPRICE_URL = (
-    "https://www.mea.or.th/en/our-services/tariff-calculation/other/-yosbxMGAjzp0"
-)
-MEA_FT_URL = "https://www.mea.or.th/our-services/tariff-calculation/ft/bG2m6iSUN"
-MEA_URL = "www.mea.or.th"
+PEA_TARIFF_URL = "https://www.pea.co.th/our-services/tariff"
+PEA_FT_URL = "https://www.pea.co.th/our-services/tariff/ft"
+PEA_URL = "www.pea.co.th"
 TZ = ZoneInfo("Asia/Bangkok")
+
+THAI_MONTHS = [
+    "มกราคม",
+    "กุมภาพันธ์",
+    "มีนาคม",
+    "เมษายน",
+    "พฤษภาคม",
+    "มิถุนายน",
+    "กรกฎาคม",
+    "สิงหาคม",
+    "กันยายน",
+    "ตุลาคม",
+    "พฤศจิกายน",
+    "ธันวาคม",
+]
+_MONTH = f"({'|'.join(THAI_MONTHS)})"
+
+# "Electricity tariff structure ... (effective from the bill of <month> <year>"
+TARIFF_LINK_PATTERN = re.compile(
+    rf"โครงสร้างอัตราค่าไฟฟ้าปี.*ตั้งแต่ค่าไฟฟ้าประจำเดือน\s*{_MONTH}\s*(\d{{4}})"
+)
+# "Ft for the months of <month> - <month> <year>"
+FT_LINK_PATTERN = re.compile(
+    rf"ค่า Ft ประจำเดือน\s*{_MONTH}\s*[-–]\s*{_MONTH}\s*(\d{{4}})"
+)
+# Rate of the "from the 401st unit" bracket of type 1.1.2. The text extracted from the
+# PDFs can lack some Thai characters, so this only relies on the numbers.
+BASE_RATE_PATTERN = re.compile(
+    r"1\.1\.2 (?:(?!\d\.\d\.1).)*?\D401\D[^\d\n]*(\d+\.\d+)", re.DOTALL
+)
+# "<rate> baht". The first one is the household rate when there are several.
+FT_RATE_PATTERN = re.compile(r"(-?\d+\.\d+)\s+บาท")
 
 
 def _as_localtime(dt: datetime | None) -> datetime:
@@ -170,6 +203,70 @@ def fetch_generation_forecast(
     return production_breakdowns.to_list()
 
 
+def _get(session: Session, url: str) -> bytes:
+    response = session.get(url)
+    if response.status_code != 200:
+        raise ParserException("TH.py", f"{url} returned {response.status_code}", "TH")
+    return response.content
+
+
+def _year_month(thai_month: str, buddhist_year: str) -> tuple[int, int]:
+    return int(buddhist_year) - 543, THAI_MONTHS.index(thai_month) + 1
+
+
+def _get_tariff_url(session: Session, now: datetime) -> str:
+    """Find the PDF with the base tariffs in force in the month of `now`."""
+    soup = BeautifulSoup(_get(session, PEA_TARIFF_URL), "lxml")
+    urls = {}
+    for link in soup.find_all("a", href=True):
+        if match := TARIFF_LINK_PATTERN.search(link.text):
+            urls[_year_month(*match.groups())] = urljoin(PEA_TARIFF_URL, link["href"])
+
+    in_force = [start for start in urls if start <= (now.year, now.month)]
+    if not in_force:
+        raise ParserException("TH.py", f"no base tariff for {now:%Y-%m}", "TH")
+    return urls[max(in_force)]
+
+
+def _get_ft_url(session: Session, now: datetime) -> str:
+    """Find the PDF with the Ft rate for the month of `now`."""
+    soup = BeautifulSoup(_get(session, PEA_FT_URL), "lxml")
+    for link in soup.find_all("a", href=True):
+        if match := FT_LINK_PATTERN.search(link.text):
+            first_month, last_month, year = match.groups()
+            start = _year_month(first_month, year)
+            end = _year_month(last_month, year)
+            if start <= (now.year, now.month) <= end:
+                break
+    else:
+        raise ParserException("TH.py", f"no Ft rate for {now:%Y-%m}", "TH")
+
+    view_url = urljoin(PEA_FT_URL, link["href"])
+    soup = BeautifulSoup(_get(session, view_url), "lxml")
+    pdf_link = soup.find("a", href=re.compile(r"/ft/.*\.pdf"))
+    if pdf_link is None:
+        raise ParserException("TH.py", f"no Ft document in {view_url}", "TH")
+    return urljoin(view_url, pdf_link["href"])
+
+
+def _parse_rate(pattern: re.Pattern, text: str, url: str) -> float:
+    match = pattern.search(text)
+    if match is None:
+        raise ParserException("TH.py", f"no rate found in {url}", "TH")
+    return float(match.group(1))
+
+
+def _fetch_rate(session: Session, url: str, pattern: re.Pattern) -> float:
+    """Fetch a rate (THB/kWh) from a PEA PDF document."""
+    content = _get(session, url)
+    if not content.startswith(b"%PDF"):
+        raise ParserException("TH.py", f"{url} is not a PDF", "TH")
+    with pdfplumber.open(BytesIO(content)) as pdf:
+        # The rates are in the first pages, the rest are other tariffs and notes
+        text = "\n".join(page.extract_text() for page in pdf.pages[:4])
+    return _parse_rate(pattern, text, url)
+
+
 def fetch_price(
     zone_key: ZoneKey = ZoneKey("TH"),
     session: Session | None = None,
@@ -177,8 +274,8 @@ def fetch_price(
     logger: Logger = getLogger(__name__),
 ) -> list[dict[str, Any]]:
     """
-    Fetch the base tariff data from the MEA (Unit in THB). This is then added up with
-    Float Time (Ft) rate from another MEA's webpage (Unit in Satang (THB/100)).
+    Fetch the base tariff from the PEA and add the Float Time (Ft) rate for the
+    current month, both in THB/kWh.
 
     The Thai MEA/PEA Electicity Fee calculation are as follows:
     AmountDue = (BasePrice** + FtRate) * UnitAmountInKWh
@@ -192,50 +289,20 @@ def fetch_price(
     if target_datetime is not None:
         raise NotImplementedError("This parser is not yet able to parse past dates")
 
-    # Fetch price from MEA table.
-    # `price_base` is 'Over 400 kWh (up from 401st)' from Table 1.1
-    with session.get(MEA_BASEPRICE_URL) as response:
-        soup_base = BeautifulSoup(response.content, "lxml")
-
-    if response.status_code != 200:
-        raise ParserException(
-            parser="TH.py",
-            message=f"{MEA_BASEPRICE_URL} returned {response.status_code}",
-            zone_key=zone_key,
-        )
-
-    unit_price_table = soup_base.find_all("table")[1]
-    price_base = unit_price_table.find_all("td")[8].text
-
-    # Available Ft pricing history dated back as far as September 2535 B.E. (1992 C.E.)
-    # `price_ft` slot's is 0+(month number), additional +13 is needed if that slot is " "
-    # For 2023 multi-Ft rates, we assumed the household rate.
-    with session.get(MEA_FT_URL) as response:
-        soup_ft = BeautifulSoup(response.content, "lxml")
-
-    if response.status_code != 200:
-        raise ParserException(
-            parser="TH.py",
-            message=f"{MEA_FT_URL} returned {response.status_code}",
-            zone_key=zone_key,
-        )
-
-    ft_rate_table = soup_ft.find_all("table")[0]
     now_local = datetime.now(tz=TZ)
-    curr_ft_month = now_local.month
-    price_ft = ft_rate_table.find_all("td")[curr_ft_month].text
+    # `price_base` is 'Over 400 kWh (up from 401st)' from type 1.1.2
+    price_base = _fetch_rate(
+        session, _get_tariff_url(session, now_local), BASE_RATE_PATTERN
+    )
+    price_ft = _fetch_rate(session, _get_ft_url(session, now_local), FT_RATE_PATTERN)
 
-    if price_ft == "\xa0":
-        price_ft = ft_rate_table.find_all("td")[curr_ft_month + 13].text
-    if "\n" in price_ft:
-        price_ft = re.findall(r"\d+\.\d+", price_ft)[0]
     prices = PriceList(logger)
     prices.append(
         zoneKey=zone_key,
         currency="THB",
         datetime=now_local.replace(minute=0, second=0, microsecond=0),
-        price=float(price_base) * 1000 + float(price_ft) * 10,
-        source=MEA_URL,
+        price=round((price_base + price_ft) * 1000, 2),
+        source=PEA_URL,
     )
     return prices.to_list()
 
