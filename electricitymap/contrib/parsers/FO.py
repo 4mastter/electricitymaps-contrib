@@ -1,7 +1,6 @@
+from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
-from itertools import groupby
 from logging import Logger, getLogger
-from operator import itemgetter
 from zoneinfo import ZoneInfo
 
 from requests import Session
@@ -39,7 +38,117 @@ MAP_ZONE_KEY_TO_REALTIME_API_DATA_KEY = {
     "FO-SI": "S_E",
 }
 
+# Suðuroy has its own grid. The historical API gives some of its power plants the
+# wrong area or fuel (Botnur is in "Main", the wind farm is "Oil"), so both are set here.
+SOUTH_POWER_PLANTS = {
+    "Botnur": "hydro",
+    "Sumba": "solar",
+    "Suðuroy": "wind",
+    "Vágur": "oil",
+}
+
+# The live API sends values like 27000 MW for signals it has no data for.
+# The installed capacity of the whole country is below 200 MW.
+MAX_LIVE_POWER_MW = 1000
+
 VALID_ZONE_KEYS = [ZoneKey("FO"), ZoneKey("FO-MI"), ZoneKey("FO-SI")]
+
+
+def _fetch_historical_entries(
+    zone_key: ZoneKey,
+    session: Session,
+    group: str,
+    start: datetime,
+    end: datetime,
+) -> list[dict]:
+    """Fetches hourly production from start (included) to end (excluded), both in UTC."""
+    response = session.get(
+        "https://www.sev.fo/api/elproduction/search",
+        params={
+            "type": "item",
+            "group": group,
+            "from": start.strftime("%Y%m%d%H%M%S"),
+            "to": end.strftime("%Y%m%d%H%M%S"),
+        },
+    )
+    if not response.ok:
+        raise ParserException(
+            PARSER,
+            f"Exception when fetching production error code: {response.status_code}: {response.text}",
+            zone_key,
+        )
+    return response.json()
+
+
+def _fetch_historical_total(
+    zone_key: ZoneKey, session: Session, start: datetime, end: datetime
+) -> dict[datetime, dict[str, float]]:
+    """Production of the whole country by hour and mode."""
+    production = defaultdict(lambda: defaultdict(float))
+    incomplete = set()
+    for entry in _fetch_historical_entries(
+        zone_key, session, "motivepower", start, end
+    ):
+        # dates are in UTC when grouping by motive power
+        dt = datetime.fromisoformat(entry["date"]).replace(tzinfo=UTC)
+        mode = MAP_PRODUCTION_MODE[entry["motivepower"]]
+        if entry["mwh"] is None:
+            incomplete.add(dt)
+        else:
+            production[dt][mode] += entry["mwh"]
+    return {dt: modes for dt, modes in production.items() if dt not in incomplete}
+
+
+def _fetch_historical_south(
+    zone_key: ZoneKey,
+    session: Session,
+    start: datetime,
+    end: datetime,
+    logger: Logger,
+) -> tuple[dict[datetime, dict[str, float]], dict[datetime, float]]:
+    """Production of Suðuroy by hour and mode, and discharge of its battery by hour."""
+
+    def utc_offset(dt: datetime) -> timedelta:
+        return dt.astimezone(TIMEZONE).utcoffset()
+
+    # Dates are in local time when grouping by power plant, so the two 01:00 hours of the
+    # autumn clock change look the same. Ask for the hours before and after a change separately.
+    periods = [(start, end)]
+    dt = start
+    while dt < end:
+        if utc_offset(dt) != utc_offset(start):
+            periods = [(start, dt), (dt, end)]
+            break
+        dt += timedelta(hours=1)
+
+    entries = defaultdict(lambda: defaultdict(list))
+    for period_start, period_end in periods:
+        for entry in _fetch_historical_entries(
+            zone_key, session, "powerplant", period_start, period_end
+        ):
+            if entry["powerplant"] in SOUTH_POWER_PLANTS:
+                dt = datetime.fromisoformat(entry["date"]).replace(tzinfo=UTC)
+                dt -= utc_offset(period_start)
+                entries[dt][entry["powerplant"]].append(entry["mwh"])
+
+    production = {}
+    battery_discharge = {}
+    for dt, power_plants in entries.items():
+        # without one of the power plants, its production would end up in the main grid
+        missing = SOUTH_POWER_PLANTS.keys() - power_plants.keys()
+        if missing or any(None in values for values in power_plants.values()):
+            logger.warning(f"Skipping {dt}: incomplete data for Suðuroy {missing}")
+            continue
+        # The wind farm has a single entry until at least September 2022 and two from
+        # November 2022. The last one is the wind turbines. The other one acts like its
+        # battery discharging, as it rises when the wind drops, so it is not counted as wind.
+        *battery, wind = power_plants["Suðuroy"]
+        battery_discharge[dt] = sum(battery)
+        production[dt] = {
+            mode: wind if power_plant == "Suðuroy" else sum(power_plants[power_plant])
+            for power_plant, mode in SOUTH_POWER_PLANTS.items()
+        }
+    return production, battery_discharge
 
 
 def _fetch_production_historical(
@@ -61,60 +170,41 @@ def _fetch_production_historical(
     References:
         https://www.sev.fo/framleidsla/hagtoel
     """
+    target_date_utc = datetime.combine(target_datetime_utc, time(), tzinfo=UTC)
+    start = target_date_utc - timedelta(days=1)
+    end = target_date_utc + timedelta(days=1)
 
-    # API provides max one day of backlog
-    target_date_utc_to = datetime.combine(target_datetime_utc, time(), tzinfo=UTC)
-    target_date_utc_from = target_date_utc_to - timedelta(days=1)
+    south, battery_discharge = _fetch_historical_south(
+        zone_key, session, start, end, logger
+    )
+    if zone_key == ZoneKey("FO-SI"):
+        production = south
+    else:
+        total = _fetch_historical_total(zone_key, session, start, end)
+        production = {dt: total[dt] for dt in total if dt in south}
+        for dt, modes in production.items():
+            # the national total counts what the battery in Suðuroy discharges as wind
+            if "wind" in modes:
+                modes["wind"] = max(modes["wind"] - battery_discharge[dt], 0)
+            if zone_key == ZoneKey("FO-MI"):
+                # the only solar plant is in Suðuroy
+                modes.pop("solar", None)
+                for mode in modes:
+                    # totals are rounded, so the difference can be slightly below zero
+                    modes[mode] = max(modes[mode] - south[dt].get(mode, 0), 0)
 
-    # API takes local days as query parameters and returns data for the corresponding interval as UTC
-    target_date_local_to = target_date_utc_to.astimezone(tz=TIMEZONE)
-    target_date_local_from = target_date_utc_from.astimezone(tz=TIMEZONE)
-
-    # during SDT local time is UTC + 0 so day boundaries align
-    # but during DST local time is UTC + 1 so the data for UTC 23:00 is at 00:00 of the next local day, which will thus need to be requested
-    if target_date_local_to.dst():
-        target_date_local_to = target_date_local_to + timedelta(days=1)
-
-    url = f"https://www.sev.fo/api/elproduction/search?type=item&group=powerplant&from={target_date_local_from.strftime('%Y%m%d')}170000&to={target_date_local_to.strftime('%Y%m%d')}170000"
-    response = session.get(url)
-    if not response.ok:
+    if not production:
         raise ParserException(
             PARSER,
-            f"Exception when fetching production error code: {response.status_code}: {response.text}",
+            f"No complete production data between {start} and {end}",
             zone_key,
         )
 
-    hourly_production_for_each_power_plant = response.json()
-
     production_breakdown_list = ProductionBreakdownList(logger)
-
-    hourly_production_for_each_power_plant_by_hour = groupby(
-        hourly_production_for_each_power_plant, key=itemgetter("date")
-    )
-    for hour, group in hourly_production_for_each_power_plant_by_hour:
-        dt = datetime.fromisoformat(hour).replace(tzinfo=UTC)
-
-        # filter out entries outside of time window of interest (which happens if DST)
-        end_of_day = target_date_utc_to + timedelta(days=1) - timedelta(microseconds=1)
-        if dt < target_date_utc_from or dt > end_of_day:
-            continue
-
+    for dt in sorted(production):
         production_mix = ProductionMix()
-
-        for power_plant_data in group:
-            # filter out entries for areas that are not relevant
-            area = power_plant_data["area"]
-            if (
-                zone_key == ZoneKey("FO-MI")
-                and area != "Main"
-                or zone_key == ZoneKey("FO-SI")
-                and area != "South"
-            ):
-                continue
-
-            production_mode = MAP_PRODUCTION_MODE[power_plant_data["motivepower"]]
-            production_mix.add_value(production_mode, power_plant_data["mwh"])
-
+        for mode, value in production[dt].items():
+            production_mix.add_value(mode, value)
         production_breakdown_list.append(
             zoneKey=zone_key,
             datetime=dt,
@@ -147,6 +237,9 @@ def _fetch_production_live(
         )
 
     obj = response.json()
+    if zone_key == ZoneKey("FO-SI"):
+        # "VindS_E" also includes what the battery of the wind farm discharges
+        obj["VindS_E"] = obj["SuVind_E"]
 
     production_breakdown_list = ProductionBreakdownList(logger)
     production_mix = ProductionMix()
@@ -168,6 +261,9 @@ def _fetch_production_live(
                 )
             # Power (MW)
             value = float(value.replace(",", "."))
+            if value > MAX_LIVE_POWER_MW:
+                logger.info(f"Ignoring {key}: {value} MW is not a real value")
+                continue
             production_mix.add_value(generation_type, value)
         else:
             continue
